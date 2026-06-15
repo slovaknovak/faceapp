@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Live2D + MediaPipe — face retargeting</title>
+
+  <!-- 1) Cubism Core (proprietárny runtime Live2D) -->
+  <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
+  <!-- 2) PIXI.js v7 -->
+  <script src="https://cdn.jsdelivr.net/npm/pixi.js@7.x/dist/pixi.min.js"></script>
+  <!-- 3) pixi-live2d-display (fork kompatibilný s PIXI 7) -->
+  <script src="https://cdn.jsdelivr.net/gh/RaSan147/pixi-live2d-display@v0.5.0-ls-8/dist/index.min.js"></script>
+
+  <style>
+    body { margin: 0; background: #1a1a1f; font-family: system-ui, sans-serif; color: #eee; }
+    #live2d { position: fixed; inset: 0; }
+    #webcam { position: fixed; top: 12px; right: 12px; width: 160px; border-radius: 8px;
+              transform: scaleX(-1); opacity: 0.8; }
+    #calib { position: fixed; bottom: 16px; left: 16px; padding: 10px 16px; font-size: 15px;
+             border: 0; border-radius: 8px; background: #4f7cff; color: #fff; cursor: pointer; }
+    #status { position: fixed; bottom: 16px; left: 150px; font-size: 13px; opacity: 0.7; }
+  </style>
+</head>
+<body>
+  <canvas id="live2d"></canvas>
+  <video id="webcam" autoplay playsinline muted></video>
+  <button id="calib">Kalibrovať (seď pokojne)</button>
+  <span id="status">načítavam…</span>
+
+  <script type="module">
+    import { FilesetResolver, FaceLandmarker }
+      from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18";
+    import { createRetargeter, live2dAdapter, standardLive2DConfig }
+      from "./retargeter.js";
+
+    // ⚠️ SEM daj cestu k svojmu modelu (.model3.json). Voľné sample modely: live2d.com/en/learn/sample/
+    const MODEL_URL = "./model/your_model.model3.json";
+
+    const status = document.getElementById("status");
+    const setStatus = (t) => (status.textContent = t);
+
+    // --- Live2D cez PIXI ---
+    const app = new PIXI.Application({
+      view: document.getElementById("live2d"),
+      resizeTo: window,
+      backgroundAlpha: 0,
+    });
+    setStatus("načítavam model…");
+    const model = await PIXI.live2d.Live2DModel.from(MODEL_URL);
+    app.stage.addChild(model);
+    model.anchor.set(0.5, 0.5);
+    model.position.set(window.innerWidth / 2, window.innerHeight / 2);
+    model.scale.set(0.35); // doladi podľa veľkosti modelu
+
+    // --- Retargeter (tvoj core) ---
+    const rt = createRetargeter(standardLive2DConfig, live2dAdapter(model));
+
+    // --- MediaPipe FaceLandmarker ---
+    setStatus("načítavam MediaPipe…");
+    const fileset = await FilesetResolver.forVisionTasks(
+      "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm"
+    );
+    const landmarker = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: {
+        modelAssetPath:
+          "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+        delegate: "GPU",
+      },
+      outputFaceBlendshapes: true,
+      outputFacialTransformationMatrixes: true, // pre polohu hlavy
+      runningMode: "VIDEO",
+      numFaces: 1,
+    });
+
+    // --- Webkamera (vyžaduje localhost alebo HTTPS!) ---
+    const video = document.getElementById("webcam");
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+    video.srcObject = stream;
+    await new Promise((r) => (video.onloadedmetadata = r));
+    await video.play();
+    setStatus("beží — klikni Kalibrovať");
+
+    // rotačná matica (4x4, column-major) -> yaw/pitch/roll v radiánoch
+    function matrixToEuler(m) {
+      if (!m) return {};
+      const r02 = m[8], r12 = m[9], r22 = m[10], r10 = m[1], r11 = m[5];
+      return {
+        yaw: Math.atan2(r02, r22),
+        pitch: Math.asin(Math.max(-1, Math.min(1, -r12))),
+        roll: Math.atan2(r10, r11),
+      };
+      // pozn.: znamienka možno budú chcieť prehodiť podľa konkrétneho modelu
+    }
+
+    // posledné namerané blendshapes (pre tlačidlo kalibrácie)
+    let lastBs = null;
+
+    function loop() {
+      const res = landmarker.detectForVideo(video, performance.now());
+      if (res.faceBlendshapes?.length) {
+        const bs = {};
+        for (const c of res.faceBlendshapes[0].categories) bs[c.categoryName] = c.score;
+        lastBs = bs;
+        const head = matrixToEuler(res.facialTransformationMatrixes?.[0]?.data);
+        rt.update(bs, head);
+      }
+      requestAnimationFrame(loop);
+    }
+    loop();
+
+    document.getElementById("calib").onclick = () => {
+      if (lastBs) {
+        rt.calibrate(lastBs);
+        setStatus("kalibrované ✓");
+      }
+    };
+  </script>
+</body>
+</html>
